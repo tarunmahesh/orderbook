@@ -2,7 +2,7 @@
 
 A central limit order book (CLOB) and matching engine written in C++20.
 
-**2.7M orders/sec, 167 ns p50 / 667 ns p99 order latency** on 1M randomized orders (Release build, Apple Silicon). Benchmark details are [below](#benchmark).
+**2.7M orders/sec, 167 ns p50 / 667 ns p99 order latency** on 1M randomized orders (Release build, Apple M4). Benchmark details are [below](#benchmark).
 
 ## Features
 
@@ -72,6 +72,8 @@ Each `OrderBook` guards its state with a `std::shared_mutex`: exclusive for add,
 | Order latency, p99.9 | 3.1 µs |
 | Cancel latency, p50 / p99 | 542 ns / 2.4 µs |
 
+**Hardware:** Apple M4, Release build (`-O3 -march=native`), single thread.
+
 **Workload** (`stress` command, fixed seed 42):
 - 1,000,000 orders on one symbol, buy or sell with equal probability
 - Prices uniform in $99.00 to $101.00, quantities uniform in 1 to 500
@@ -82,7 +84,7 @@ Each `OrderBook` guards its state with a `std::shared_mutex`: exclusive for add,
 **How it's measured:**
 - **Order latency** wraps each `Exchange::newOrder` call: book lookup, locking and matching.
 - **Throughput** is 1M divided by the wall time of the whole loop, so it also counts random order generation and the cancels. That's why 1 / throughput (~370 ns) sits above the mean order latency (222 ns).
-- Timings use `std::chrono::high_resolution_clock`, which ticks about every 41.7 ns on Apple Silicon, so latencies are rounded to that step.
+- Timings use `std::chrono::high_resolution_clock`, which ticks about every 41.7 ns on the M4 (a 24 MHz timer), so latencies are rounded to that step.
 - Trade logging is off during the benchmark.
 
 **Note:** an earlier version measured about 270K orders/sec. Two things in the test harness caused it. Every fill was printed to stdout inside the timed path, and random cancels used `vector::erase`, which is O(n). Removing the print and switching to swap-and-pop gave a 10x speedup without touching the matching engine.
