@@ -1,28 +1,31 @@
-# Lock-Free Order Book + Matching Engine
+# Order Book + Matching Engine
 
-A production-grade central limit order book (CLOB) written in C++20.
+A central limit order book (CLOB) and matching engine written in C++20.
+
+**2.7M orders/sec, 167 ns p50 / 667 ns p99 order latency** on 1M randomized orders (Release build, Apple Silicon). Benchmark details are [below](#benchmark).
 
 ## Features
 
-- **Price-time priority FIFO matching** for all order types
-- **Order types**: Limit, Market, IOC (Immediate-or-Cancel), FOK (Fill-or-Kill)
-- **O(1) cancel** via iterator map — no linear scans
-- **FIX-lite parser** for tag=value message submission
-- **Multi-symbol Exchange** layer with per-book latency tracking
+- **Price-time priority (FIFO) matching** for limit, market, IOC (immediate-or-cancel) and FOK (fill-or-kill) orders
+- **O(1) cancels** through an order-ID-to-iterator index, so no linear scans
+- **Integer-cent prices** (`int64_t`) to avoid floating-point error
+- **FIX-style parser** for `tag=value` order messages
+- **Multi-symbol exchange** layer with per-operation latency tracking
 - **Latency stats**: min / mean / p50 / p90 / p99 / p99.9 / max
 - **Market data**: best bid/ask, midpoint, spread, VWAP, bid/ask ladder
-- **Interactive CLI** for manual order entry
+- **Interactive CLI** for manual order entry and stress testing
 
 ## Build
 
 ```bash
 mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-make -j$(nproc)
+cmake .. -DCMAKE_BUILD_TYPE=Release    # -O3 -march=native
+make -j
 ./orderbook
 ```
 
-For debug + ASAN:
+Debug build with AddressSanitizer and UBSan:
+
 ```bash
 cmake .. -DCMAKE_BUILD_TYPE=Debug
 ```
@@ -32,54 +35,107 @@ cmake .. -DCMAKE_BUILD_TYPE=Debug
 ```
 Exchange
 ├── OrderBook[AAPL]   (one per symbol)
-│   ├── bids_: map<Price, PriceLevel, greater>   O(log N) insert/lookup
+│   ├── bids_: map<Price, PriceLevel, greater>   O(log N) price level lookup
 │   ├── asks_: map<Price, PriceLevel, less>
 │   ├── orderStore_: unordered_map<OrderId, Order>
-│   └── orderPos_:   unordered_map<OrderId, list::iterator>  <- O(1) cancel
+│   └── orderPos_:   unordered_map<OrderId, list::iterator>   O(1) cancel
 ├── OrderBook[MSFT]
 └── LatencyTracker
 ```
 
-### Matching Rules
+Each price level is a FIFO queue of resting orders. `orderPos_` stores each order's position in its queue, so a cancel removes it directly without searching.
 
-1. **Limit**: crosses book until price boundary; remainder rests
-2. **Market**: sweeps entire side; remainder cancelled
-3. **IOC**: matches like limit; remainder immediately cancelled
-4. **FOK**: pre-checks available liquidity; all-or-nothing
+### Matching rules
 
-### Price Representation
+1. **Limit**: crosses the book up to its limit price; any remainder rests.
+2. **Market**: sweeps the opposite side; any remainder is cancelled.
+3. **IOC**: matches like a limit order; any remainder is cancelled immediately.
+4. **FOK**: checks available liquidity first and fills completely or not at all.
 
-Prices are stored as `int64_t` in **cents** to avoid floating-point issues.
-`15000` = $150.00. All display functions divide by 100.
+### Prices
 
-## CLI Commands
+Prices are `int64_t` cents: `15000` = $150.00. Display functions divide by 100.
+
+### Concurrency
+
+Each `OrderBook` guards its state with a `std::shared_mutex`: exclusive for add, cancel and modify, shared for reads like best bid/ask. Matching is almost all writes, so the lock mostly serializes access. A production design would run one matching thread per symbol fed by a queue (see [Next steps](#next-steps)).
+
+## Benchmark
+
+| Metric | Value |
+|---|---|
+| Throughput | **2,703,287 orders/sec** (1M orders in 369.9 ms) |
+| Order latency, mean | 222 ns |
+| Order latency, p50 | **167 ns** |
+| Order latency, p90 | 333 ns |
+| Order latency, p99 | **667 ns** |
+| Order latency, p99.9 | 3.1 µs |
+| Cancel latency, p50 / p99 | 542 ns / 2.4 µs |
+
+**Workload** (`stress` command, fixed seed 42):
+- 1,000,000 orders on one symbol, buy or sell with equal probability
+- Prices uniform in $99.00 to $101.00, quantities uniform in 1 to 500
+- One third each limit, IOC and market orders
+- Every 10th order also cancels a random resting limit order
+- About 519K trades executed
+
+**How it's measured:**
+- **Order latency** wraps each `Exchange::newOrder` call: book lookup, locking and matching.
+- **Throughput** is 1M divided by the wall time of the whole loop, so it also counts random order generation and the cancels. That's why 1 / throughput (~370 ns) sits above the mean order latency (222 ns).
+- Timings use `std::chrono::high_resolution_clock`, which ticks about every 41.7 ns on Apple Silicon, so latencies are rounded to that step.
+- Trade logging is off during the benchmark.
+
+**Note:** an earlier version measured about 270K orders/sec. Two things in the test harness caused it. Every fill was printed to stdout inside the timed path, and random cancels used `vector::erase`, which is O(n). Removing the print and switching to swap-and-pop gave a 10x speedup without touching the matching engine.
+
+**Reproduce:**
 
 ```
-buy   AAPL 15000 100        # Limit buy 100 shares @ $150.00
-sell  AAPL 15010 50         # Limit sell 50 shares @ $150.10
-mktbuy  AAPL 100            # Market buy 100
-mktsell AAPL 50             # Market sell 50
+./orderbook
+> stress NVDA 1000000
+> stats
+```
+
+Run one stress test per launch, because `stats` covers every order since the program started. Numbers vary a few percent between runs and by machine.
+
+## CLI commands
+
+```
+buy   AAPL 15000 100        # limit buy 100 @ $150.00
+sell  AAPL 15010 50         # limit sell 50 @ $150.10
+mktbuy  AAPL 100            # market buy 100
+mktsell AAPL 50             # market sell 50
 ioc   AAPL buy 15000 200    # IOC buy
 fok   AAPL sell 15010 100   # FOK sell
-cancel AAPL 7               # Cancel order id=7
-book  AAPL 10               # Print top 10 levels
-stress NVDA 100000          # Stress test
-stats                       # Print latency report
+cancel AAPL 7               # cancel order id 7
+book  AAPL 10               # print top 10 levels
+fix   <raw_fix_string>      # submit a FIX message
+stress NVDA 1000000         # stress test
+stats                       # latency report
 ```
 
-## FIX Message Format
+## FIX message format
 
 ```
 35=D|49=CLIENT1|55=AAPL|54=1|38=100|44=15000|40=2|
 ```
 
-Tags: `35`=MsgType, `49`=Sender, `55`=Symbol, `54`=Side(1=Buy,2=Sell),
-`38`=Qty, `44`=Price(cents), `40`=OrdType(1=Mkt,2=Lmt,3=IOC,4=FOK),
-`41`=OrigOrderId (cancel/modify)
+| Tag | Field |
+|---|---|
+| 35 | MsgType |
+| 49 | Sender |
+| 55 | Symbol |
+| 54 | Side (1 = buy, 2 = sell) |
+| 38 | Quantity |
+| 44 | Price (cents) |
+| 40 | OrdType (1 = market, 2 = limit, 3 = IOC, 4 = FOK) |
+| 41 | OrigOrderId (cancel/modify) |
 
-## Extending
+This is a simplified `tag=value` format, not a full FIX session layer.
 
-- **Multicast market data**: hook `onTrade` / `onOrderUpdate` callbacks
-- **Persistence**: serialize `orderStore_` to disk via flatbuffers
-- **Network gateway**: wrap `Exchange::submitFix()` behind a TCP acceptor
-- **Lock-free**: replace `shared_mutex` with a seqlock for the hot path
+## Next steps
+
+- **Single-threaded matching per symbol**, fed by a single-producer queue instead of a reader-writer lock
+- **Cache-friendly price levels**: a tick-indexed array instead of `std::map` for the bounded price range
+- **Market data feed**: publish through the `onTrade` / `onOrderUpdate` callbacks
+- **Persistence**: serialize `orderStore_` to disk
+- **Network gateway**: put `Exchange::submitFix()` behind a TCP acceptor
