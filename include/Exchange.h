@@ -10,6 +10,8 @@
 class Exchange {
 public:
     Exchange() : orderLatency_("Order Roundtrip"), cancelLatency_("Cancel") {}
+public:
+    bool printTrades = true;
 
     // Register a trading symbol
     void addSymbol(const std::string& sym) {
@@ -18,6 +20,7 @@ public:
         auto book = std::make_unique<OrderBook>(sym);
 
         book->onTrade([this](const Trade& t) {
+            if (!printTrades) return;
             std::cout << "[TRADE] " << t.symbol
                       << " | qty=" << t.quantity
                       << " @ $" << std::fixed << std::setprecision(2) << t.priceAsDouble()

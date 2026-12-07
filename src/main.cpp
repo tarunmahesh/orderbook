@@ -10,6 +10,7 @@
 // Stress test: flood the engine with random orders
 // ---------------------------------------------------------------------------
 void runStressTest(Exchange& ex, const std::string& sym, int nOrders = 50000) {
+    ex.printTrades = false;
     std::cout << "\n=== Stress Test: " << nOrders << " orders on " << sym << " ===\n";
 
     std::mt19937 rng(42);
@@ -41,7 +42,8 @@ void runStressTest(Exchange& ex, const std::string& sym, int nOrders = 50000) {
         if (!activeIds.empty() && (i % 10 == 0)) {
             size_t idx = rng() % activeIds.size();
             ex.cancel(sym, activeIds[idx]);
-            activeIds.erase(activeIds.begin() + idx);
+            activeIds[idx] = activeIds.back();
+            activeIds.pop_back();
         }
     }
 
@@ -50,6 +52,7 @@ void runStressTest(Exchange& ex, const std::string& sym, int nOrders = 50000) {
     double throughput = nOrders / (ms / 1000.0);
 
     auto& book = ex.getBook(sym);
+    ex.printTrades = true;
     std::cout << std::fixed << std::setprecision(2)
               << "Completed in " << ms << " ms\n"
               << "Throughput: " << (uint64_t)throughput << " orders/sec\n"
